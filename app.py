@@ -148,6 +148,7 @@ if st.session_state.get("store_error"):
 PAGES = ["🏫 Школа и звонки", "📚 Справочники", "⛔ Ограничения", "🧮 Нагрузка",
          "⚙️ Автосоставление", "📅 Расписание", "💾 Импорт / экспорт"]
 page = st.sidebar.radio("Раздел", PAGES)
+st.sidebar.markdown("👨‍💻 **Автор программы: Шайхимов А.А.**")
 st.sidebar.markdown("---")
 st.sidebar.caption("Порядок работы: звонки → справочники → ограничения → нагрузка → автосоставление.")
 
@@ -618,3 +619,6 @@ elif page == PAGES[6]:
         st.subheader("Очистка")
         if st.checkbox("Я понимаю, что всё будет удалено") and st.button("🗑 Очистить все данные"):
             S.wipe(); toast("Данные удалены"); st.rerun()
+    st.markdown("---")
+    st.markdown("<div style='text-align:center'>👨‍💻 <b>Автор программы: Шайхимов А.А.</b></div>",
+                unsafe_allow_html=True)
