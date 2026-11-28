@@ -547,6 +547,59 @@ class Solver:
         out.append(("Статистика", f"Всего окон у учителей: {tg}"))
         return out
 
+    def repair_rooms(self):
+        """Дочистка кабинетов: у каждого урока свой свободный кабинет, совпадений нет.
+        Порядок поиска: кабинеты-кандидаты → того же типа → общие → любой свободный подходящий по местам."""
+        if not self.p.rooms:
+            return 0
+        fixed = 0
+        by_type = self.p.rooms_by_type
+        for e in self.p.events:
+            i = e.idx
+            d, l = self.slot[i]
+            rooms = list(self.room[i])
+            changed = False
+            for k, m in enumerate(e.members):
+                r = rooms[k]
+                bad = (r is None or self.R[(r, d, l)] > 1 or (d, l) in self.room_unavail.get(r, ())
+                       or r in rooms[:k])
+                if not bad:
+                    continue
+                cls = self.p.classes[e.class_id]
+                try:
+                    need = int(cls.get("students") or 0)
+                except (TypeError, ValueError):
+                    need = 0
+                if m.split_key:
+                    need = (need + 1) // 2
+                rt = (self.p.subjects[m.subject_id].get("room_type") or "общий").strip().lower()
+                tiers = [[x for x in m.rooms if x], by_type.get(rt, []), by_type.get("общий", []),
+                         sorted(self.p.rooms, key=lambda x: int(self.p.rooms[x].get("capacity") or 999))]
+
+                def free(x, own=r):
+                    occ = self.R[(x, d, l)] - (1 if x == own else 0)
+                    return (occ == 0 and (d, l) not in self.room_unavail.get(x, ()) and x not in rooms[:k]
+                            and x not in rooms[k + 1:])
+
+                def fits(x):
+                    cap = self.p.rooms[x].get("capacity")
+                    return not cap or not need or int(cap) >= need
+
+                new = None
+                for ti, tier in enumerate(tiers):
+                    cand = [x for x in tier if free(x) and (ti < 2 or fits(x))]
+                    if cand:
+                        new = cand[0]
+                        break
+                if new is not None and new != r:
+                    rooms[k] = new
+                    changed = True
+                    fixed += 1
+            if changed:
+                self._remove(i)
+                self._place(i, (d, l), rooms)
+        return fixed
+
     def hard_count(self):
         return sum(1 for kind, _ in self.violations() if kind == "Жёсткое")
 
@@ -576,6 +629,8 @@ def solve(data: dict, time_limit: float = 20.0, restarts: int = 1, seed: int | N
         if best is None or cost < best[0]:
             best = (cost, s)
     cost, s = best
+    s.repair_rooms()
+    cost = s.total_cost()
     viol = s.violations()
     return dict(lessons=s.result(), cost=round(cost, 1),
                 hard=sum(1 for v in viol if v[0] == "Жёсткое"),
@@ -583,27 +638,45 @@ def solve(data: dict, time_limit: float = 20.0, restarts: int = 1, seed: int | N
                 events=len(prob.events))
 
 
-def check_lessons(data: dict, lessons: list) -> list:
-    """Проверка готового/отредактированного вручную расписания на накладки."""
+def find_conflicts(data: dict, lessons: list):
+    """Ищет совпадения в готовом расписании.
+    Возвращает (messages, marks): marks[индекс урока] = список причин ('учитель', 'кабинет', 'класс')."""
     classes = {c["id"]: c["name"] for c in data["classes"]}
     teachers = {t["id"]: (t.get("short") or t["full_name"]) for t in data["teachers"]}
     rooms = {r["id"]: r["name"] for r in data.get("rooms", [])}
-    out = []
+    subjects = {s["id"]: (s.get("short") or s["name"]) for s in data["subjects"]}
     by_t = defaultdict(list); by_r = defaultdict(list); by_c = defaultdict(list)
-    for x in lessons:
+    for i, x in enumerate(lessons):
         k = (int(x["day"]), int(x["lesson_no"]))
-        by_t[(x["teacher_id"],) + k].append(x)
+        by_t[(x["teacher_id"],) + k].append(i)
         if x.get("room_id"):
-            by_r[(x["room_id"],) + k].append(x)
-        by_c[(x["class_id"],) + k].append(x)
-    for (t, d, l), xs in by_t.items():
-        if len(xs) > 1:
-            out.append(f"Учитель {teachers.get(t, t)}: накладка — {DAY_NAMES[d]}, {l} урок")
-    for (r, d, l), xs in by_r.items():
-        if len(xs) > 1:
-            out.append(f"Кабинет {rooms.get(r, r)}: накладка — {DAY_NAMES[d]}, {l} урок")
-    for (c, d, l), xs in by_c.items():
-        keys = {x.get("split_key") for x in xs}
-        if len(xs) > 1 and (None in keys or len(keys) > 1):
-            out.append(f"Класс {classes.get(c, c)}: накладка — {DAY_NAMES[d]}, {l} урок")
-    return out
+            by_r[(x["room_id"],) + k].append(i)
+        by_c[(x["class_id"],) + k].append(i)
+    msgs, marks = [], defaultdict(list)
+
+    def who(ix):
+        return " / ".join(f'{classes.get(lessons[j]["class_id"], "?")} {subjects.get(lessons[j]["subject_id"], "?")}'
+                          f' ({teachers.get(lessons[j]["teacher_id"], "?")})' for j in ix)
+
+    for (t, d, l), ix in by_t.items():
+        if len(ix) > 1:
+            msgs.append(f"Учитель {teachers.get(t, t)}: совпадение — {DAY_NAMES[d]}, {l} урок: {who(ix)}")
+            for j in ix:
+                marks[j].append("учитель")
+    for (r, d, l), ix in by_r.items():
+        if len(ix) > 1:
+            msgs.append(f"Кабинет {rooms.get(r, r)}: совпадение — {DAY_NAMES[d]}, {l} урок: {who(ix)}")
+            for j in ix:
+                marks[j].append("кабинет")
+    for (c, d, l), ix in by_c.items():
+        keys = {lessons[j].get("split_key") for j in ix}
+        if len(ix) > 1 and (None in keys or len(keys) > 1):
+            msgs.append(f"Класс {classes.get(c, c)}: совпадение — {DAY_NAMES[d]}, {l} урок: {who(ix)}")
+            for j in ix:
+                marks[j].append("класс")
+    return msgs, dict(marks)
+
+
+def check_lessons(data: dict, lessons: list) -> list:
+    """Проверка готового/отредактированного вручную расписания на накладки (список сообщений)."""
+    return find_conflicts(data, lessons)[0]

@@ -70,8 +70,11 @@ create table if not exists teachers (
     short                text,
     max_lessons_per_day  int,     -- null = без лимита
     max_gaps_per_day     int,     -- null = без лимита (окна)
+    color                text,    -- цвет учителя в расписании (HEX), null = автоматически
     unique (full_name)
 );
+-- Миграция для базы, созданной раньше:
+alter table teachers add column if not exists color text;
 
 -- ---------- Запреты по времени (учитель / класс / кабинет) ----------
 create table if not exists unavailability (

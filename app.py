@@ -14,7 +14,8 @@ import streamlit as st
 import db
 import demo_data
 import excel_io
-from solver import DAY_NAMES, DEFAULT_MAX_PER_DAY, check_lessons, solve
+from colors import CONFLICT_FILL, teacher_colors
+from solver import DAY_NAMES, DEFAULT_MAX_PER_DAY, check_lessons, find_conflicts, solve
 
 st.set_page_config(page_title="Расписание школы РК", page_icon="📅", layout="wide")
 
@@ -78,24 +79,56 @@ def edit_table(table, rows, columns, config=None, fk=None, key=None, help_text=N
             toast(f"Сохранено: {len(recs)} записей")
             st.rerun()
         except Exception as e:
-            st.error(f"Ошибка сохранения: {e}")
+            msg = str(e)
+            if "color" in msg or "groups_count" in msg:
+                msg += (" — база создана старой версией схемы. Выполните в Supabase → SQL Editor:\n"
+                        "alter table classes add column if not exists groups_count int not null default 1;\n"
+                        "alter table teachers add column if not exists color text;")
+            st.error(f"Ошибка сохранения: {msg}")
 
 
-def grid_for(lessons, D, entity_col, entity_id, names, bells):
-    """Сетка день × урок для одного класса/учителя/кабинета."""
-    lessons_no = sorted({b["lesson_no"] for b in bells}) or list(range(1, 8))
-    btime = {b["lesson_no"]: f'{b["start_time"]}–{b["end_time"]}' for b in bells}
-    grid = pd.DataFrame("", index=[f"{l} ({btime.get(l, '')})" for l in lessons_no], columns=DAY_NAMES[:D])
-    for x in lessons:
-        if x[entity_col] != entity_id:
+def styled_grid(rows, cols, cellmap, text_fn, tcol, marks, lessons):
+    """Таблица с цветами: цвет учителя; при совпадении — красный и «⚠ СОВПАДЕНИЕ»."""
+    txt = pd.DataFrame("", index=rows, columns=cols)
+    css = pd.DataFrame("", index=rows, columns=cols)
+    for (r, c), ix in cellmap.items():
+        if r not in txt.index or c not in txt.columns or not ix:
             continue
-        cell = names(x)
-        r = f'{x["lesson_no"]} ({btime.get(x["lesson_no"], "")})'
-        if r not in grid.index:
+        reasons = sorted({x for i in ix for x in marks.get(i, [])})
+        body = " | ".join(text_fn(i) for i in ix)
+        if reasons:
+            txt.loc[r, c] = f"⚠ СОВПАДЕНИЕ ({', '.join(reasons)}): {body}"
+            css.loc[r, c] = f"background-color: #{CONFLICT_FILL}; color: white; font-weight: bold"
+        else:
+            txt.loc[r, c] = body
+            css.loc[r, c] = f"background-color: #{tcol.get(lessons[ix[0]]['teacher_id'], 'FFFFFF')}; color: black"
+    return txt.style.apply(lambda _: css, axis=None)
+
+
+def grid_for(lessons, D, entity_col, entity_id, text_fn, bells, tcol, marks):
+    """Цветная сетка день × урок для одного класса / учителя / кабинета."""
+    lessons_no = sorted({b["lesson_no"] for b in bells}) or sorted({int(x["lesson_no"]) for x in lessons}) or list(range(1, 8))
+    btime = {b["lesson_no"]: f'{str(b["start_time"])[:5]}–{str(b["end_time"])[:5]}' for b in bells}
+    rows = [f"{l} ({btime.get(l, '')})" for l in lessons_no]
+    cellmap = {}
+    for i, x in enumerate(lessons):
+        if x.get(entity_col) != entity_id:
             continue
-        c = DAY_NAMES[int(x["day"])]
-        grid.loc[r, c] = (grid.loc[r, c] + " | " if grid.loc[r, c] else "") + cell
-    return grid
+        r = f'{int(x["lesson_no"])} ({btime.get(int(x["lesson_no"]), "")})'
+        cellmap.setdefault((r, DAY_NAMES[int(x["day"])]), []).append(i)
+    return styled_grid(rows, DAY_NAMES[:D], cellmap, text_fn, tcol, marks, lessons)
+
+
+def color_legend(d, lessons, tcol):
+    subj_full = {s["id"]: s["name"] for s in d["subjects"]}
+    chips = []
+    for t in sorted(d["teachers"], key=lambda t: t["full_name"]):
+        subs = list(dict.fromkeys(subj_full.get(x["subject_id"], "") for x in lessons if x["teacher_id"] == t["id"]))
+        if not subs:
+            continue
+        chips.append(f'<span style="background:#{tcol[t["id"]]};color:#000;padding:3px 8px;border-radius:6px;'
+                     f'margin:2px;display:inline-block;font-size:0.85em">{t["full_name"]} — {", ".join(subs)}</span>')
+    st.markdown(" ".join(chips), unsafe_allow_html=True)
 
 
 def name_funcs(d):
@@ -219,11 +252,13 @@ elif page == PAGES[1]:
                            "allow_double": st.column_config.CheckboxColumn("Сдвоенный (5–11)")})
     with t4:
         edit_table("teachers", sorted(d["teachers"], key=lambda t: t["full_name"]),
-                   ["full_name", "short", "max_lessons_per_day", "max_gaps_per_day"],
+                   ["full_name", "short", "max_lessons_per_day", "max_gaps_per_day", "color"],
                    config={"full_name": st.column_config.TextColumn("ФИО", required=True),
                            "short": st.column_config.TextColumn("Сокращение"),
                            "max_lessons_per_day": st.column_config.NumberColumn("Макс. уроков в день", min_value=1),
-                           "max_gaps_per_day": st.column_config.NumberColumn("Макс. окон в день", min_value=0)})
+                           "max_gaps_per_day": st.column_config.NumberColumn("Макс. окон в день", min_value=0),
+                           "color": st.column_config.TextColumn(
+                               "Цвет (необяз.)", help="HEX, например FFD6A5. Пусто — цвет назначится автоматически")})
 
 # ================================================================ 3. Ограничения
 elif page == PAGES[2]:
@@ -458,40 +493,46 @@ elif page == PAGES[5]:
                            file_name="raspisanie_shkoly.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-        conf = check_lessons(d, lessons)
+        conf, marks = find_conflicts(d, lessons)
+        tcol = teacher_colors(d["teachers"])
         if conf:
-            st.error("Накладки:\n\n- " + "\n- ".join(conf))
+            st.error(f"⚠ Найдено совпадений: {len(conf)} (выделены красным в таблицах)\n\n- " + "\n- ".join(conf))
         else:
-            st.success("Проверка: накладок нет.")
+            st.success("✅ Совпадений нет: учителя, кабинеты и классы не пересекаются.")
+        with st.expander("🎨 Цвета учителей (каждый учитель и его предметы — свой цвет)"):
+            color_legend(d, lessons, tcol)
 
-        t1, t2, t3, t4, t5 = st.tabs(["По классам", "По учителям", "По кабинетам", "Все классы", "✏️ Ручная правка"])
+        txt_c = lambda i: (f'{subj.get(lessons[i]["subject_id"])} · {teach.get(lessons[i]["teacher_id"])} · '
+                           f'{room.get(lessons[i].get("room_id"), "-")}')
+        txt_t = lambda i: (f'{cls.get(lessons[i]["class_id"])} · {subj.get(lessons[i]["subject_id"])} · '
+                           f'{room.get(lessons[i].get("room_id"), "-")}')
+        txt_r = lambda i: (f'{cls.get(lessons[i]["class_id"])} · {subj.get(lessons[i]["subject_id"])} · '
+                           f'{teach.get(lessons[i]["teacher_id"])}')
+        t1, t2, t3, t4, t5 = st.tabs(["Все классы", "По классам", "По учителям", "По кабинетам", "✏️ Ручная правка"])
         with t1:
-            c = st.selectbox("Класс", sorted(d["classes"], key=lambda c: ((c.get("grade") or 0), c["name"])), format_func=lambda c: c["name"])
-            st.dataframe(grid_for(lessons, D, "class_id", c["id"],
-                                  lambda x: f'{subj.get(x["subject_id"])} · {teach.get(x["teacher_id"])} · {room.get(x.get("room_id"), "-")}',
-                                  d["bells"]), use_container_width=True)
-        with t2:
-            t = st.selectbox("Учитель", sorted(d["teachers"], key=lambda t: t["full_name"]), format_func=lambda t: t["full_name"])
-            st.dataframe(grid_for(lessons, D, "teacher_id", t["id"],
-                                  lambda x: f'{cls.get(x["class_id"])} · {subj.get(x["subject_id"])} · {room.get(x.get("room_id"), "-")}',
-                                  d["bells"]), use_container_width=True)
-        with t3:
-            if d["rooms"]:
-                r = st.selectbox("Кабинет", sorted(d["rooms"], key=lambda r: r["name"]), format_func=lambda r: r["name"])
-                st.dataframe(grid_for(lessons, D, "room_id", r["id"],
-                                      lambda x: f'{cls.get(x["class_id"])} · {subj.get(x["subject_id"])}', d["bells"]),
-                             use_container_width=True)
-        with t4:
             day = st.selectbox("День", list(range(D)), format_func=lambda i: DAY_NAMES[i])
             lessons_no = sorted({b["lesson_no"] for b in d["bells"]}) or list(range(1, 8))
             cs = sorted(d["classes"], key=lambda c: ((c.get("grade") or 0), c["name"]))
-            g = pd.DataFrame("", index=lessons_no, columns=[c["name"] for c in cs])
-            for x in lessons:
-                if int(x["day"]) == day and int(x["lesson_no"]) in g.index:
-                    col = cls.get(x["class_id"])
-                    txt = f'{subj.get(x["subject_id"])} ({room.get(x.get("room_id"), "-")})'
-                    g.loc[int(x["lesson_no"]), col] = (g.loc[int(x["lesson_no"]), col] + " / " if g.loc[int(x["lesson_no"]), col] else "") + txt
-            st.dataframe(g, use_container_width=True)
+            cellmap = {}
+            for i, x in enumerate(lessons):
+                if int(x["day"]) == day:
+                    cellmap.setdefault((int(x["lesson_no"]), cls.get(x["class_id"])), []).append(i)
+            st.dataframe(styled_grid(lessons_no, [c["name"] for c in cs], cellmap,
+                                     lambda i: f'{subj.get(lessons[i]["subject_id"])} ({teach.get(lessons[i]["teacher_id"])}, '
+                                               f'{room.get(lessons[i].get("room_id"), "-")})', tcol, marks, lessons),
+                         use_container_width=True, height=38 * (len(lessons_no) + 1))
+        with t2:
+            c = st.selectbox("Класс", sorted(d["classes"], key=lambda c: ((c.get("grade") or 0), c["name"])), format_func=lambda c: c["name"])
+            st.dataframe(grid_for(lessons, D, "class_id", c["id"], txt_c, d["bells"], tcol, marks), use_container_width=True)
+        with t3:
+            t = st.selectbox("Учитель", sorted(d["teachers"], key=lambda t: t["full_name"]), format_func=lambda t: t["full_name"])
+            st.markdown(f'<span style="background:#{tcol[t["id"]]};padding:3px 10px;border-radius:6px">'
+                        f'{t["full_name"]}</span>', unsafe_allow_html=True)
+            st.dataframe(grid_for(lessons, D, "teacher_id", t["id"], txt_t, d["bells"], tcol, marks), use_container_width=True)
+        with t4:
+            if d["rooms"]:
+                r = st.selectbox("Кабинет", sorted(d["rooms"], key=lambda r: r["name"]), format_func=lambda r: r["name"])
+                st.dataframe(grid_for(lessons, D, "room_id", r["id"], txt_r, d["bells"], tcol, marks), use_container_width=True)
         with t5:
             st.caption("Измените день, номер урока или кабинет. Перед сохранением приложение проверит накладки.")
             df = pd.DataFrame(lessons)

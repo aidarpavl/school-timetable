@@ -34,7 +34,8 @@ SHEETS = {
                ("Подгрупп (1 = не делится)", "groups_count", 16), ("Домашний кабинет", "home_room", 18),
                ("Первый урок", "first_lesson", 12), ("Макс. уроков в день", "max_lessons_per_day", 14)],
     "Учителя": [("ФИО", "full_name", 36), ("Сокращение", "short", 16),
-                ("Макс. уроков в день", "max_lessons_per_day", 14), ("Макс. окон в день", "max_gaps_per_day", 14)],
+                ("Макс. уроков в день", "max_lessons_per_day", 14), ("Макс. окон в день", "max_gaps_per_day", 14),
+                ("Цвет (HEX, необязательно)", "color", 14)],
     "Кабинеты": [("Кабинет", "name", 16), ("Тип", "room_type", 16), ("Мест", "capacity", 8)],
     "Предметы": [("Предмет", "name", 28), ("Сокращение", "short", 12), ("Балл трудности", "difficulty", 12),
                  ("Тип кабинета", "room_type", 16), ("Макс. в день", "max_per_day", 10),
@@ -278,7 +279,8 @@ def import_workbook(content: bytes, current: dict, mode: str = "update"):
         merge("teachers", tr, "full_name", lambda s, b: dict(
             full_name=_s(s.get("full_name")), short=_s(s.get("short")) or (b or {}).get("short") or _short_name(_s(s.get("full_name"))),
             max_lessons_per_day=_i(s.get("max_lessons_per_day"), (b or {}).get("max_lessons_per_day")),
-            max_gaps_per_day=_i(s.get("max_gaps_per_day"), (b or {}).get("max_gaps_per_day"))))
+            max_gaps_per_day=_i(s.get("max_gaps_per_day"), (b or {}).get("max_gaps_per_day")),
+            color=_hex(s.get("color")) or (b or {}).get("color")))
 
     # --- Классы
     cr = _read_sheet(wb, "Классы")
@@ -374,6 +376,11 @@ def import_workbook(content: bytes, current: dict, mode: str = "update"):
     return changes, errors, summary
 
 
+def _hex(v):
+    v = (_s(v) or "").lstrip("#").upper()
+    return v if len(v) == 6 and all(ch in "0123456789ABCDEF" for ch in v) else None
+
+
 def _short_name(full):
     if not full:
         return None
@@ -389,7 +396,12 @@ def _sheet_of(table):
 
 # =================================================================== ВЫГРУЗКА РАСПИСАНИЯ
 def export_schedule(data: dict, lessons: list, title: str = "") -> bytes:
-    """Расписание всей школы в Excel: общий лист, листы по дням, по классам, по учителям, по кабинетам."""
+    """Расписание всей школы в Excel. Каждый учитель (и его предметы) — свой цвет на всех листах;
+    совпадения (учитель / кабинет / класс в одно время) — красным с пометкой «⚠ СОВПАДЕНИЕ»."""
+    from openpyxl.styles import GradientFill
+    from colors import CONFLICT_FILL, CONFLICT_TEXT, teacher_colors
+    from solver import find_conflicts
+
     s = data.get("settings") or {}
     D = int(s.get("days_per_week") or 5)
     bells = sorted(data.get("bells", []), key=lambda b: b["lesson_no"])
@@ -398,21 +410,58 @@ def export_schedule(data: dict, lessons: list, title: str = "") -> bytes:
     subj = {x["id"]: (x.get("short") or x["name"]) for x in data["subjects"]}
     subj_full = {x["id"]: x["name"] for x in data["subjects"]}
     teach = {t["id"]: (t.get("short") or t["full_name"]) for t in data["teachers"]}
+    t_full = {t["id"]: t["full_name"] for t in data["teachers"]}
     room = {r["id"]: r["name"] for r in data.get("rooms", [])}
     classes = sorted(data["classes"], key=lambda c: ((c.get("grade") or 0), c["name"]))
     cname = {c["id"]: c["name"] for c in classes}
+    tcol = teacher_colors(data["teachers"])
+    conf_msgs, marks = find_conflicts(data, lessons)
 
-    cell = {}   # (class_id, day, lesson) -> [text]
-    for x in lessons:
-        k = (x["class_id"], int(x["day"]), int(x["lesson_no"]))
+    by_class, by_teacher, by_room = {}, {}, {}
+    for i, x in enumerate(lessons):
+        k = (int(x["day"]), int(x["lesson_no"]))
+        by_class.setdefault((x["class_id"],) + k, []).append(i)
+        by_teacher.setdefault((x["teacher_id"],) + k, []).append(i)
+        if x.get("room_id"):
+            by_room.setdefault((x["room_id"],) + k, []).append(i)
+
+    def txt_class(i):
+        x = lessons[i]
         sg = " (гр)" if x.get("split_key") else ""
-        cell.setdefault(k, []).append(f'{subj.get(x["subject_id"], "")}{sg}\n{teach.get(x["teacher_id"], "")}'
-                                      f' · {room.get(x.get("room_id"), "—")}')
+        return f'{subj.get(x["subject_id"], "")}{sg}\n{teach.get(x["teacher_id"], "")} · {room.get(x.get("room_id"), "—")}'
 
-    wb = Workbook()
-    head_fill = PatternFill("solid", fgColor="1F4E78")
-    day_fills = ["DDEBF7", "E2EFDA", "FFF2CC", "FCE4D6", "EDE7F6", "E7E6E6"]
+    def txt_teacher(i):
+        x = lessons[i]
+        return f'{cname.get(x["class_id"], "")} {subj.get(x["subject_id"], "")}\n{room.get(x.get("room_id"), "—")}'
+
+    def txt_room(i):
+        x = lessons[i]
+        return f'{cname.get(x["class_id"], "")} {subj.get(x["subject_id"], "")}\n{teach.get(x["teacher_id"], "")}'
+
     wrap = Alignment(wrap_text=True, vertical="center", horizontal="center")
+    head_fill = PatternFill("solid", fgColor="1F4E78")
+    THICK = Side(style="medium", color="1F4E78")
+
+    def paint(c, ix, text_fn, size=9):
+        """Заполнить ячейку уроками ix: цвет учителя или красный при совпадении."""
+        if not ix:
+            c.value = ""
+            return 0
+        reasons = sorted({r for i in ix for r in marks.get(i, [])})
+        body = "\n".join(text_fn(i) for i in ix)
+        if reasons:
+            c.value = f"{CONFLICT_TEXT} ({', '.join(reasons)})\n{body}"
+            c.fill = PatternFill("solid", fgColor=CONFLICT_FILL)
+            c.font = Font(size=size, bold=True, color="FFFFFF")
+            return len(ix) * 2 + 1
+        c.value = body
+        cols = list(dict.fromkeys(tcol.get(lessons[i]["teacher_id"], "FFFFFF") for i in ix))
+        if len(cols) == 1:
+            c.fill = PatternFill("solid", fgColor=cols[0])
+        else:   # подгруппы с разными учителями — ячейка из двух цветов
+            c.fill = GradientFill(type="linear", degree=0, stop=cols[:2] if len(cols) == 2 else cols[:3])
+        c.font = Font(size=size)
+        return len(ix) * 2
 
     def header(ws, row, values, widths=None):
         for j, v in enumerate(values, 1):
@@ -427,38 +476,41 @@ def export_schedule(data: dict, lessons: list, title: str = "") -> bytes:
 
     school = s.get("school_name") or "Школа"
     full_title = f"{school} — расписание уроков {s.get('academic_year') or ''} {('· ' + title) if title else ''}".strip()
+    status = (f"⚠ Найдено совпадений: {len(conf_msgs)} — см. лист «Совпадения»" if conf_msgs
+              else "✅ Совпадений нет: учителя, кабинеты и классы не пересекаются")
 
+    wb = Workbook()
     # 1) Вся школа: строки = день × урок, столбцы = классы
     ws = wb.active
     ws.title = "Вся школа"
     title_row(ws, full_title, len(classes) + 3)
-    header(ws, 2, ["День", "№", "Время"] + [c["name"] for c in classes], [13, 4, 12] + [22] * len(classes))
-    r = 3
+    ws.cell(row=2, column=1, value=status).font = Font(bold=True, color="C00000" if conf_msgs else "00703C")
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max(len(classes) + 3, 1))
+    header(ws, 3, ["День", "№", "Время"] + [c["name"] for c in classes], [13, 4, 12] + [22] * len(classes))
+    r = 4
     for d in range(D):
         start = r
-        fill = PatternFill("solid", fgColor=day_fills[d % len(day_fills)])
-        for l in lnos:
+        for li, l in enumerate(lnos):
             ws.cell(row=r, column=2, value=l)
             ws.cell(row=r, column=3, value=btime.get(l, ""))
+            lines = 2
             for j, c in enumerate(classes, 4):
-                ws.cell(row=r, column=j, value="\n".join(cell.get((c["id"], d, l), [])))
+                lines = max(lines, paint(ws.cell(row=r, column=j), by_class.get((c["id"], d, l), []), txt_class))
             for j in range(1, len(classes) + 4):
                 x = ws.cell(row=r, column=j)
-                x.border, x.alignment, x.fill = BORDER, wrap, fill
-                if j > 3:
-                    x.font = Font(size=9)
-            n = max([len(cell.get((c["id"], d, l), [])) for c in classes] + [1])
-            ws.row_dimensions[r].height = 26 * n + 4
+                x.alignment = wrap
+                x.border = Border(left=THIN, right=THIN, bottom=THIN, top=THICK if li == 0 else THIN)
+            ws.row_dimensions[r].height = 13 * lines + 4
             r += 1
         ws.cell(row=start, column=1, value=DAY_NAMES[d]).font = Font(bold=True)
         ws.merge_cells(start_row=start, start_column=1, end_row=r - 1, end_column=1)
         ws.cell(row=start, column=1).alignment = Alignment(text_rotation=90, vertical="center", horizontal="center")
-    ws.freeze_panes = "D3"
+    ws.freeze_panes = "D4"
     ws.page_setup.orientation = "landscape"
     ws.page_setup.fitToWidth = 1
     ws.sheet_properties.pageSetUpPr.fitToPage = True
 
-    # 2) По классам — один лист, блок на каждый класс (удобно печатать)
+    # 2) По классам — блок на каждый класс
     wc = wb.create_sheet("По классам")
     title_row(wc, full_title, D + 2)
     r = 3
@@ -469,79 +521,108 @@ def export_schedule(data: dict, lessons: list, title: str = "") -> bytes:
         r += 1
         for l in lnos:
             wc.cell(row=r, column=1, value=l); wc.cell(row=r, column=2, value=btime.get(l, ""))
+            lines = 2
             for d in range(D):
-                wc.cell(row=r, column=3 + d, value="\n".join(cell.get((c["id"], d, l), [])))
+                lines = max(lines, paint(wc.cell(row=r, column=3 + d), by_class.get((c["id"], d, l), []), txt_class, 10))
             for j in range(1, D + 3):
                 x = wc.cell(row=r, column=j); x.border, x.alignment = BORDER, wrap
-            n = max([len(cell.get((c["id"], d, l), [])) for d in range(D)] + [1])
-            wc.row_dimensions[r].height = 26 * n + 4
+            wc.row_dimensions[r].height = 14 * lines + 4
             r += 1
         r += 2
 
-    # 3) По учителям: строки = учителя, столбцы = день/урок
+    # 3) По учителям: строка учителя окрашена его цветом
     wt = wb.create_sheet("По учителям")
     title_row(wt, full_title, 2 + D * len(lnos))
-    cols = ["Учитель", "Часов"] + [f"{DAY_NAMES[d][:2]} {l}" for d in range(D) for l in lnos]
-    header(wt, 2, cols, [28, 7] + [9] * (D * len(lnos)))
-    tcell = {}
-    for x in lessons:
-        tcell[(x["teacher_id"], int(x["day"]), int(x["lesson_no"]))] = \
-            f'{cname.get(x["class_id"], "")}\n{subj.get(x["subject_id"], "")}'
+    header(wt, 2, ["Учитель", "Часов"] + [f"{DAY_NAMES[d][:2]} {l}" for d in range(D) for l in lnos],
+           [28, 7] + [10] * (D * len(lnos)))
     r = 3
     for t in sorted(data["teachers"], key=lambda t: t["full_name"]):
-        n = sum(1 for k in tcell if k[0] == t["id"])
+        n = sum(len(v) for k, v in by_teacher.items() if k[0] == t["id"])
         if not n:
             continue
-        wt.cell(row=r, column=1, value=t["full_name"]); wt.cell(row=r, column=2, value=n)
-        j = 3
+        nc = wt.cell(row=r, column=1, value=t["full_name"])
+        nc.fill = PatternFill("solid", fgColor=tcol.get(t["id"], "FFFFFF")); nc.font = Font(bold=True)
+        wt.cell(row=r, column=2, value=n)
+        j, lines = 3, 2
         for d in range(D):
-            for l in lnos:
-                x = wt.cell(row=r, column=j, value=tcell.get((t["id"], d, l), ""))
-                x.border, x.alignment = BORDER, wrap
-                x.font = Font(size=8)
-                if d % 2:
-                    x.fill = PatternFill("solid", fgColor="F2F2F2")
+            for li, l in enumerate(lnos):
+                x = wt.cell(row=r, column=j)
+                lines = max(lines, paint(x, by_teacher.get((t["id"], d, l), []), txt_teacher, 8))
+                x.alignment = wrap
+                x.border = Border(left=THICK if li == 0 else THIN, right=THIN, top=THIN, bottom=THIN)
                 j += 1
         wt.cell(row=r, column=1).border = BORDER; wt.cell(row=r, column=2).border = BORDER
-        wt.row_dimensions[r].height = 30
+        wt.row_dimensions[r].height = 12 * lines + 4
         r += 1
     wt.freeze_panes = "C3"
 
-    # 4) По кабинетам
+    # 4) По кабинетам: занятость кабинета, цвет — учитель
     wr_ = wb.create_sheet("По кабинетам")
     title_row(wr_, full_title, 1 + D * len(lnos))
     header(wr_, 2, ["Кабинет"] + [f"{DAY_NAMES[d][:2]} {l}" for d in range(D) for l in lnos],
-           [16] + [8] * (D * len(lnos)))
-    rc = {}
-    for x in lessons:
-        if x.get("room_id"):
-            rc[(x["room_id"], int(x["day"]), int(x["lesson_no"]))] = f'{cname.get(x["class_id"], "")}\n{subj.get(x["subject_id"], "")}'
+           [16] + [10] * (D * len(lnos)))
     r = 3
     for rm in sorted(data.get("rooms", []), key=lambda r: r["name"]):
         wr_.cell(row=r, column=1, value=rm["name"]).border = BORDER
-        j = 2
+        j, lines = 2, 2
         for d in range(D):
-            for l in lnos:
-                x = wr_.cell(row=r, column=j, value=rc.get((rm["id"], d, l), ""))
-                x.border, x.alignment, x.font = BORDER, wrap, Font(size=8)
+            for li, l in enumerate(lnos):
+                x = wr_.cell(row=r, column=j)
+                lines = max(lines, paint(x, by_room.get((rm["id"], d, l), []), txt_room, 8))
+                x.alignment = wrap
+                x.border = Border(left=THICK if li == 0 else THIN, right=THIN, top=THIN, bottom=THIN)
                 j += 1
-        wr_.row_dimensions[r].height = 30
+        wr_.row_dimensions[r].height = 12 * lines + 4
         r += 1
     wr_.freeze_panes = "B3"
 
-    # 5) Плоский список (для фильтров и сводных таблиц)
+    # 5) Совпадения
+    wx = wb.create_sheet("Совпадения")
+    header(wx, 1, ["№", "Совпадение"], [5, 130])
+    if conf_msgs:
+        for i, m in enumerate(conf_msgs, 2):
+            wx.cell(row=i, column=1, value=i - 1).border = BORDER
+            c = wx.cell(row=i, column=2, value=m)
+            c.border, c.fill, c.font = BORDER, PatternFill("solid", fgColor="FFC7CE"), Font(color="9C0006")
+    else:
+        c = wx.cell(row=2, column=2, value="✅ Совпадений нет: ни один учитель, кабинет или класс не занят дважды в одно время")
+        c.font = Font(bold=True, color="00703C")
+
+    # 6) Цвета учителей (легенда)
+    wg = wb.create_sheet("Цвета учителей")
+    header(wg, 1, ["Учитель", "Цвет", "Предметы", "Классы", "Часов"], [34, 10, 50, 40, 8])
+    r = 2
+    for t in sorted(data["teachers"], key=lambda t: t["full_name"]):
+        mine = [x for x in lessons if x["teacher_id"] == t["id"]]
+        fill = PatternFill("solid", fgColor=tcol.get(t["id"], "FFFFFF"))
+        vals = [t["full_name"], "", ", ".join(dict.fromkeys(subj_full.get(x["subject_id"], "") for x in mine)),
+                ", ".join(sorted({cname.get(x["class_id"], "") for x in mine},
+                                 key=lambda n: (int("".join(ch for ch in n if ch.isdigit()) or 0), n))),
+                len(mine)]
+        for j, v in enumerate(vals, 1):
+            c = wg.cell(row=r, column=j, value=v)
+            c.border, c.fill, c.alignment = BORDER, fill, Alignment(wrap_text=True, vertical="center")
+        r += 1
+    wg.freeze_panes = "A2"
+
+    # 7) Плоский список
     wl = wb.create_sheet("Список уроков")
-    header(wl, 1, ["Класс", "День", "№ урока", "Время", "Предмет", "Подгруппа", "Учитель", "Кабинет"],
-           [8, 13, 8, 12, 26, 10, 28, 14])
-    t_full = {t["id"]: t["full_name"] for t in data["teachers"]}
+    header(wl, 1, ["Класс", "День", "№ урока", "Время", "Предмет", "Подгруппа", "Учитель", "Кабинет", "Совпадение"],
+           [8, 13, 8, 12, 26, 10, 28, 14, 22])
     order = {c["id"]: i for i, c in enumerate(classes)}
-    for i, x in enumerate(sorted(lessons, key=lambda x: (order.get(x["class_id"], 999), int(x["day"]), int(x["lesson_no"]))), 2):
+    idx = sorted(range(len(lessons)), key=lambda i: (order.get(lessons[i]["class_id"], 999),
+                                                     int(lessons[i]["day"]), int(lessons[i]["lesson_no"])))
+    for row, i in enumerate(idx, 2):
+        x = lessons[i]
+        bad = marks.get(i)
         vals = [cname.get(x["class_id"]), DAY_NAMES[int(x["day"])], int(x["lesson_no"]), btime.get(int(x["lesson_no"]), ""),
                 subj_full.get(x["subject_id"]), "да" if x.get("split_key") else "", t_full.get(x["teacher_id"]),
-                room.get(x.get("room_id"))]
+                room.get(x.get("room_id")), ("⚠ " + ", ".join(sorted(set(bad)))) if bad else ""]
+        fill = PatternFill("solid", fgColor=CONFLICT_FILL if bad else tcol.get(x["teacher_id"], "FFFFFF"))
         for j, v in enumerate(vals, 1):
-            wl.cell(row=i, column=j, value=v).border = BORDER
-    wl.auto_filter.ref = f"A1:H{max(2, len(lessons) + 1)}"
+            c = wl.cell(row=row, column=j, value=v)
+            c.border, c.fill = BORDER, fill
+    wl.auto_filter.ref = f"A1:I{max(2, len(lessons) + 1)}"
     wl.freeze_panes = "A2"
 
     buf = io.BytesIO()
