@@ -556,7 +556,7 @@ class Solver:
             d, l = self.slot[e.idx]
             for m, r in zip(e.members, self.room[e.idx]):
                 rows.append(dict(workload_id=m.workload_id, class_id=e.class_id, subject_id=m.subject_id,
-                                 teacher_id=m.teacher_id, room_id=r, split_key=m.split_key,
+                                 teacher_id=m.teacher_id, room_id=r, split_key=m.split_key, locked=False,
                                  day=d, lesson_no=l))
         return rows
 

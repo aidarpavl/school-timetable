@@ -117,7 +117,7 @@ def build():
 
     for name, grade in CLASSES:
         classes.append(dict(id=uid("class", name), name=name, grade=grade, shift=1, language="каз",
-                            students=26, home_room_id=uid("room", name), first_lesson=1,
+                            students=26, groups_count=2, home_room_id=uid("room", name), first_lesson=1,
                             max_lessons_per_day=None))
 
     # учителя

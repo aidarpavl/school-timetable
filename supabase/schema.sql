@@ -43,10 +43,14 @@ create table if not exists classes (
     shift                int  not null default 1 check (shift in (1, 2)),
     language             text default 'каз',         -- язык обучения: каз / рус
     students             int  check (students is null or students >= 0),
+    groups_count         int  not null default 1 check (groups_count between 1 and 3), -- на сколько подгрупп делится
     home_room_id         uuid references rooms(id) on delete set null,
     first_lesson         int  not null default 1,    -- с какого урока по звонкам начинается день класса (2 смена: 7..)
     max_lessons_per_day  int                          -- null = по норме для параллели
 );
+
+-- Миграция для базы, созданной раньше (безопасно выполнять повторно):
+alter table classes add column if not exists groups_count int not null default 1;
 
 -- ---------- Предметы ----------
 create table if not exists subjects (

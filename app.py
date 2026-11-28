@@ -13,6 +13,7 @@ import streamlit as st
 
 import db
 import demo_data
+import excel_io
 from solver import DAY_NAMES, DEFAULT_MAX_PER_DAY, check_lessons, solve
 
 st.set_page_config(page_title="Расписание школы РК", page_icon="📅", layout="wide")
@@ -105,38 +106,6 @@ def name_funcs(d):
     return subj, teach, room, cls
 
 
-def excel_export(d, lessons):
-    subj, teach, room, cls = name_funcs(d)
-    D = int(d["settings"]["days_per_week"])
-    bells = d["bells"]
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        # сводная: строки день+урок, столбцы классы
-        lessons_no = sorted({b["lesson_no"] for b in bells}) or list(range(1, 8))
-        idx = pd.MultiIndex.from_product([DAY_NAMES[:D], lessons_no], names=["День", "Урок"])
-        classes_sorted = sorted(d["classes"], key=lambda c: ((c.get("grade") or 0), c["name"]))
-        big = pd.DataFrame("", index=idx, columns=[c["name"] for c in classes_sorted])
-        for x in lessons:
-            key = (DAY_NAMES[int(x["day"])], int(x["lesson_no"]))
-            if key not in big.index:
-                continue
-            txt = f'{subj.get(x["subject_id"], "")} ({teach.get(x["teacher_id"], "")}, {room.get(x.get("room_id"), "-")})'
-            col = cls.get(x["class_id"])
-            big.loc[key, col] = (big.loc[key, col] + " / " if big.loc[key, col] else "") + txt
-        big.to_excel(xw, sheet_name="Все классы")
-        for c in classes_sorted:
-            g = grid_for(lessons, D, "class_id", c["id"],
-                         lambda x: f'{subj.get(x["subject_id"])} ({room.get(x.get("room_id"), "-")})', bells)
-            g.to_excel(xw, sheet_name=f'Класс {c["name"]}'[:31])
-        tbig = pd.DataFrame("", index=idx, columns=[t.get("short") or t["full_name"] for t in d["teachers"]])
-        for x in lessons:
-            key = (DAY_NAMES[int(x["day"])], int(x["lesson_no"]))
-            if key in tbig.index:
-                tbig.loc[key, teach.get(x["teacher_id"])] = f'{cls.get(x["class_id"])} {subj.get(x["subject_id"])}'
-        tbig.to_excel(xw, sheet_name="Учителя")
-    return buf.getvalue()
-
-
 # ---------------------------------------------------------------- sidebar
 st.sidebar.title("📅 Расписание РК")
 src = "Supabase ✅" if S.kind == "supabase" else "Локальный файл ⚠️"
@@ -221,20 +190,23 @@ elif page == PAGES[1]:
                    help_text="Тип кабинета связывает его с предметами (например «информатика», «спортзал»).")
     with t2:
         edit_table("classes", sorted(d["classes"], key=lambda c: (c.get("grade") or 0, c["name"])),
-                   ["name", "grade", "shift", "language", "students", "home_room_id", "first_lesson",
-                    "max_lessons_per_day"],
+                   ["name", "grade", "shift", "language", "students", "groups_count", "home_room_id",
+                    "first_lesson", "max_lessons_per_day"],
                    config={"name": st.column_config.TextColumn("Класс", required=True),
                            "grade": st.column_config.NumberColumn("Параллель", min_value=0, max_value=12),
                            "shift": st.column_config.SelectboxColumn("Смена", options=[1, 2]),
                            "language": st.column_config.SelectboxColumn("Язык обучения", options=["каз", "рус", "англ"]),
                            "students": st.column_config.NumberColumn("Учащихся", min_value=0),
+                           "groups_count": st.column_config.SelectboxColumn(
+                               "Подгрупп", options=[1, 2, 3], help="1 — класс не делится; 2–3 — деление на подгруппы"),
                            "home_room_id": st.column_config.SelectboxColumn(
                                "Домашний кабинет", options=sorted(r["name"] for r in d["rooms"])),
                            "first_lesson": st.column_config.NumberColumn("Первый урок", min_value=1, max_value=14),
                            "max_lessons_per_day": st.column_config.NumberColumn(
                                "Макс. уроков в день", help="Пусто = норма по параллели")},
                    fk={"home_room_id": (d["rooms"], "name")},
-                   help_text="Норма уроков в день по умолчанию: 1 кл — 5, 2–6 кл — 6, 7–11 кл — 7 (можно изменить).")
+                   help_text="Норма уроков в день по умолчанию: 1 кл — 5, 2–6 кл — 6, 7–11 кл — 7. "
+                             "«Подгрупп» — на сколько групп делится класс (для английского, информатики, труда).")
     with t3:
         edit_table("subjects", sorted(d["subjects"], key=lambda s: s["name"]),
                    ["name", "short", "difficulty", "room_type", "max_per_day", "allow_double"],
@@ -302,36 +274,96 @@ elif page == PAGES[3]:
         cid_f = {c["id"] for c in cls_sorted if c["name"] in f}
         shown = [w for w in d["workloads"] if not f or w["class_id"] in cid_f]
         hidden = [w for w in d["workloads"] if f and w["class_id"] not in cid_f]
-        df_cfg = {"class_id": st.column_config.SelectboxColumn("Класс", options=[c["name"] for c in cls_sorted], required=True),
-                  "subject_id": st.column_config.SelectboxColumn("Предмет", options=sorted(s["name"] for s in d["subjects"]), required=True),
-                  "teacher_id": st.column_config.SelectboxColumn("Учитель", options=sorted(t["full_name"] for t in d["teachers"]), required=True),
-                  "room_id": st.column_config.SelectboxColumn("Кабинет (жёстко)", options=sorted(r["name"] for r in d["rooms"])),
-                  "hours_per_week": st.column_config.NumberColumn("Часов в неделю", min_value=1, max_value=12, required=True),
-                  "subgroup": st.column_config.TextColumn("Подгруппа", help="1 гр / 2 гр"),
-                  "split_key": st.column_config.TextColumn("Ключ деления",
-                                                           help="Одинаковый ключ у подгрупп класса — они идут одновременно")}
-        fk = {"class_id": (d["classes"], "name"), "subject_id": (d["subjects"], "name"),
-              "teacher_id": (d["teachers"], "full_name"), "room_id": (d["rooms"], "name")}
-        st.caption("Деление на подгруппы (англ., информатика, худ. труд): две строки с разными учителями, "
-                   "подгруппы «1 гр»/«2 гр» и одинаковый «ключ деления», например «англ».")
-        # редактор (сохраняем вместе со скрытыми фильтром строками)
-        df = pd.DataFrame(shown, columns=["id", "class_id", "subject_id", "teacher_id", "room_id",
-                                          "hours_per_week", "subgroup", "split_key"])
-        rev = {}
-        for col, (target, lab) in fk.items():
-            id2l, l2id = label_maps(target, lab)
-            df[col] = df[col].map(lambda v: id2l.get(v) if v else None)
-            rev[col] = l2id
-        ed = st.data_editor(df, column_config={"id": None, **df_cfg}, num_rows="dynamic",
-                            use_container_width=True, hide_index=True, key="ed_workloads")
-        if st.button("💾 Сохранить нагрузку", type="primary"):
-            out = ed.copy()
-            for col, l2id in rev.items():
-                out[col] = out[col].map(lambda v: l2id.get(v) if isinstance(v, str) else None)
-            recs = [r for r in out.to_dict("records") if r.get("class_id") and r.get("subject_id") and r.get("teacher_id")]
-            for r in recs:
-                r["hours_per_week"] = db.clean(r.get("hours_per_week")) or 1
-            S.replace("workloads", hidden + recs); toast(f"Сохранено строк: {len(recs)}"); st.rerun()
+        subj_by = {x["id"]: x["name"] for x in d["subjects"]}
+        t_by = {x["id"]: x["full_name"] for x in d["teachers"]}
+        r_by = {x["id"]: x["name"] for x in d["rooms"]}
+        c_by = {x["id"]: x for x in d["classes"]}
+
+        # ---- добавить предмет классу: общий или по подгруппам
+        with st.expander("➕ Добавить предмет классу", expanded=not d["workloads"]):
+            a1, a2, a3 = st.columns([1, 2, 1])
+            cl = a1.selectbox("Класс", cls_sorted, format_func=lambda c: c["name"], key="add_cl")
+            sb = a2.selectbox("Предмет", sorted(d["subjects"], key=lambda x: x["name"]),
+                              format_func=lambda x: x["name"], key="add_sb")
+            hrs = a3.number_input("Часов в неделю", 1, 12, 2, key="add_h")
+            ng = int(cl.get("groups_count") or 1)
+            mode = st.radio("Как проводится", ["Общим классом", "По подгруппам"], horizontal=True, key="add_mode",
+                            help=f"Класс {cl['name']} делится на {ng} подгр. (меняется в Справочники → Классы)")
+            n_t = 1 if mode == "Общим классом" else max(2, ng)
+            tcols = st.columns(n_t + 1)
+            tsel = []
+            teachers_sorted = sorted(d["teachers"], key=lambda x: x["full_name"])
+            for k in range(n_t):
+                lbl = "Учитель" if n_t == 1 else f"Учитель {k + 1} гр"
+                tsel.append(tcols[k].selectbox(lbl, teachers_sorted, format_func=lambda x: x["full_name"],
+                                               key=f"add_t{k}", index=min(k, len(teachers_sorted) - 1)))
+            rm = tcols[-1].selectbox("Кабинет (необязательно)", [None] + sorted(d["rooms"], key=lambda x: x["name"]),
+                                     format_func=lambda x: "— авто —" if x is None else x["name"], key="add_r")
+            if st.button("Добавить", type="primary", key="add_btn"):
+                ids = [t["id"] for t in tsel]
+                if len(set(ids)) < len(ids):
+                    st.error("У подгрупп должны быть разные учителя — подгруппы идут одновременно.")
+                else:
+                    rest = [w for w in d["workloads"] if not (w["class_id"] == cl["id"] and w["subject_id"] == sb["id"])]
+                    new = []
+                    for k, t in enumerate(tsel, 1):
+                        new.append(dict(id=str(uuid.uuid4()), class_id=cl["id"], subject_id=sb["id"], teacher_id=t["id"],
+                                        room_id=rm["id"] if rm else None, hours_per_week=int(hrs),
+                                        subgroup=None if n_t == 1 else f"{k} гр",
+                                        split_key=None if n_t == 1 else sb["name"]))
+                    S.replace("workloads", rest + new)
+                    toast(f"{cl['name']}: «{sb['name']}» — {'общим классом' if n_t == 1 else f'{n_t} подгруппы'}")
+                    st.rerun()
+
+        # ---- наглядная таблица: предмет класса — общий или по подгруппам
+        grp = {}
+        for w in shown:
+            k = (w["class_id"], w["subject_id"], w.get("split_key") or "")
+            grp.setdefault(k, []).append(w)
+        view_rows = []
+        for (cid_, sid_, sk), ws in grp.items():
+            ws = sorted(ws, key=lambda w: w.get("subgroup") or "")
+            view_rows.append({"Класс": c_by.get(cid_, {}).get("name"), "Предмет": subj_by.get(sid_),
+                              "Часов": ws[0]["hours_per_week"],
+                              "Проведение": f"Подгруппы ({len(ws)})" if sk else "Общий класс",
+                              "Учителя": "; ".join(f'{w.get("subgroup") + ": " if w.get("subgroup") else ""}{t_by.get(w["teacher_id"], "?")}' for w in ws),
+                              "Кабинет": r_by.get(ws[0].get("room_id"), "авто"),
+                              "_g": (c_by.get(cid_, {}).get("grade") or 0)})
+        if view_rows:
+            vdf = pd.DataFrame(view_rows).sort_values(["_g", "Класс", "Предмет"]).drop(columns="_g")
+            st.dataframe(vdf, hide_index=True, use_container_width=True)
+
+        with st.expander("🔧 Расширенный редактор нагрузки (построчно)"):
+            df_cfg = {"class_id": st.column_config.SelectboxColumn("Класс", options=[c["name"] for c in cls_sorted], required=True),
+                      "subject_id": st.column_config.SelectboxColumn("Предмет", options=sorted(s["name"] for s in d["subjects"]), required=True),
+                      "teacher_id": st.column_config.SelectboxColumn("Учитель", options=sorted(t["full_name"] for t in d["teachers"]), required=True),
+                      "room_id": st.column_config.SelectboxColumn("Кабинет (жёстко)", options=sorted(r["name"] for r in d["rooms"])),
+                      "hours_per_week": st.column_config.NumberColumn("Часов в неделю", min_value=1, max_value=12, required=True),
+                      "subgroup": st.column_config.TextColumn("Подгруппа", help="1 гр / 2 гр"),
+                      "split_key": st.column_config.TextColumn("Ключ деления",
+                                                               help="Одинаковый ключ у подгрупп класса — они идут одновременно")}
+            fk = {"class_id": (d["classes"], "name"), "subject_id": (d["subjects"], "name"),
+                  "teacher_id": (d["teachers"], "full_name"), "room_id": (d["rooms"], "name")}
+            st.caption("Деление на подгруппы (англ., информатика, худ. труд): две строки с разными учителями, "
+                       "подгруппы «1 гр»/«2 гр» и одинаковый «ключ деления», например «англ».")
+            # редактор (сохраняем вместе со скрытыми фильтром строками)
+            df = pd.DataFrame(shown, columns=["id", "class_id", "subject_id", "teacher_id", "room_id",
+                                              "hours_per_week", "subgroup", "split_key"])
+            rev = {}
+            for col, (target, lab) in fk.items():
+                id2l, l2id = label_maps(target, lab)
+                df[col] = df[col].map(lambda v: id2l.get(v) if v else None)
+                rev[col] = l2id
+            ed = st.data_editor(df, column_config={"id": None, **df_cfg}, num_rows="dynamic",
+                                use_container_width=True, hide_index=True, key="ed_workloads")
+            if st.button("💾 Сохранить нагрузку", type="primary"):
+                out = ed.copy()
+                for col, l2id in rev.items():
+                    out[col] = out[col].map(lambda v: l2id.get(v) if isinstance(v, str) else None)
+                recs = [r for r in out.to_dict("records") if r.get("class_id") and r.get("subject_id") and r.get("teacher_id")]
+                for r in recs:
+                    r["hours_per_week"] = db.clean(r.get("hours_per_week")) or 1
+                S.replace("workloads", hidden + recs); toast(f"Сохранено строк: {len(recs)}"); st.rerun()
 
         st.subheader("Контроль часов")
         c1, c2 = st.columns(2)
@@ -391,6 +423,9 @@ elif page == PAGES[4]:
             st.warning("Есть жёсткие нарушения — увеличьте время, ослабьте запреты или проверьте нагрузку.")
         v = pd.DataFrame(res["violations"], columns=["Тип", "Описание"])
         st.dataframe(v, hide_index=True, use_container_width=True)
+        st.download_button("⬇️ Скачать расписание всей школы (Excel)", excel_io.export_schedule(d, res["lessons"]),
+                           file_name="raspisanie_shkoly.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         name = st.text_input("Название версии", f"Расписание {datetime.now():%d.%m.%Y %H:%M}")
         if st.button("💾 Сохранить версию в базу"):
             try:
@@ -419,7 +454,8 @@ elif page == PAGES[5]:
             S.set_status(vid, "active"); toast("Активное расписание обновлено"); st.rerun()
         if c2.button("🗑 Удалить версию"):
             S.delete_version(vid); toast("Удалено"); st.rerun()
-        c3.download_button("⬇️ Excel", excel_export(d, lessons), file_name="raspisanie.xlsx",
+        c3.download_button("⬇️ Вся школа в Excel", excel_io.export_schedule(d, lessons, vmap[vid]["name"]),
+                           file_name="raspisanie_shkoly.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
         conf = check_lessons(d, lessons)
@@ -463,6 +499,9 @@ elif page == PAGES[5]:
                 df["Класс"] = df["class_id"].map(cls); df["Предмет"] = df["subject_id"].map(subj)
                 df["Учитель"] = df["teacher_id"].map(teach); df["Кабинет"] = df["room_id"].map(room)
                 df["День"] = df["day"].map(lambda i: DAY_NAMES[int(i)])
+                if "locked" not in df.columns:
+                    df["locked"] = False
+                df["locked"] = df["locked"].fillna(False).astype(bool)
                 df = df.sort_values(["Класс", "day", "lesson_no"])
                 view = df[["id", "Класс", "Предмет", "Учитель", "День", "lesson_no", "Кабинет", "locked"]]
                 ed = st.data_editor(view, hide_index=True, use_container_width=True, key="manual",
@@ -504,50 +543,37 @@ elif page == PAGES[6]:
         if up and st.button("Восстановить"):
             db.import_bundle(S, json.load(up)); toast("Восстановлено"); st.rerun()
     with c2:
-        st.subheader("Импорт из Excel")
-        st.caption("Листы: rooms, classes, subjects, teachers, workloads. В workloads используйте "
-                   "названия: class, subject, teacher, room, hours_per_week, subgroup, split_key.")
-        tmpl = io.BytesIO()
-        with pd.ExcelWriter(tmpl, engine="openpyxl") as xw:
-            pd.DataFrame(columns=["name", "room_type", "capacity"]).to_excel(xw, sheet_name="rooms", index=False)
-            pd.DataFrame(columns=["name", "grade", "shift", "language", "students", "home_room", "first_lesson",
-                                  "max_lessons_per_day"]).to_excel(xw, sheet_name="classes", index=False)
-            pd.DataFrame(columns=["name", "short", "difficulty", "room_type", "max_per_day", "allow_double"]).to_excel(xw, sheet_name="subjects", index=False)
-            pd.DataFrame(columns=["full_name", "short", "max_lessons_per_day", "max_gaps_per_day"]).to_excel(xw, sheet_name="teachers", index=False)
-            pd.DataFrame(columns=["class", "subject", "teacher", "room", "hours_per_week", "subgroup", "split_key"]).to_excel(xw, sheet_name="workloads", index=False)
-        st.download_button("⬇️ Шаблон Excel", tmpl.getvalue(), file_name="shablon.xlsx")
-        xl = st.file_uploader("Загрузить заполненный шаблон", type="xlsx")
-        if xl and st.button("Импортировать Excel (заменит справочники)"):
-            try:
-                sh = pd.read_excel(xl, sheet_name=None)
-                recs = lambda n: [r for r in sh[n].to_dict("records") if any(db.clean(v) is not None for v in r.values())] if n in sh else []
-                rooms = [dict(id=str(uuid.uuid4()), **r) for r in recs("rooms")]
-                rid = {r["name"]: r["id"] for r in rooms}
-                classes = []
-                for r in recs("classes"):
-                    r = dict(r); hr = r.pop("home_room", None)
-                    classes.append(dict(id=str(uuid.uuid4()), home_room_id=rid.get(hr), **r))
-                subjects = [dict(id=str(uuid.uuid4()), **r) for r in recs("subjects")]
-                for s_ in subjects:
-                    s_["allow_double"] = bool(db.clean(s_.get("allow_double")))
-                    s_["difficulty"] = db.clean(s_.get("difficulty")) or 5
-                    s_["max_per_day"] = db.clean(s_.get("max_per_day")) or 1
-                teachers = [dict(id=str(uuid.uuid4()), **r) for r in recs("teachers")]
-                cid = {c["name"]: c["id"] for c in classes}; sid = {s_["name"]: s_["id"] for s_ in subjects}
-                tid = {t["full_name"]: t["id"] for t in teachers}
-                wl = []
-                for r in recs("workloads"):
-                    wl.append(dict(id=str(uuid.uuid4()), class_id=cid[r["class"]], subject_id=sid[r["subject"]],
-                                   teacher_id=tid[r["teacher"]], room_id=rid.get(r.get("room")),
-                                   hours_per_week=int(r["hours_per_week"]), subgroup=db.clean(r.get("subgroup")),
-                                   split_key=db.clean(r.get("split_key"))))
-                db.import_bundle(S, dict(settings=settings, bells=d["bells"], rooms=rooms, classes=classes,
-                                         subjects=subjects, teachers=teachers, unavailability=[], workloads=wl))
-                toast("Импорт выполнен"); st.rerun()
-            except KeyError as e:
-                st.error(f"Не найдено название: {e}. Проверьте, что названия в workloads совпадают со справочниками.")
-            except Exception as e:
-                st.error(f"Ошибка импорта: {e}")
+        st.subheader("📥 Загрузка из Excel")
+        st.markdown("1. Скачайте шаблон → 2. впишите классы, учителей, кабинеты, предметы и нагрузку "
+                    "→ 3. загрузите файл обратно. В листе «Нагрузка» для каждого предмета выберите "
+                    "**Общий** или **Подгруппы** и укажите учителя каждой подгруппы.")
+        b1, b2 = st.columns(2)
+        b1.download_button("⬇️ Пустой шаблон", excel_io.build_template({}), file_name="shablon_shkola.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        b2.download_button("⬇️ Шаблон с текущими данными", excel_io.build_template(d),
+                           file_name="shablon_s_dannymi.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           help="Удобно, чтобы дополнить или исправить уже введённые списки")
+        xl = st.file_uploader("Заполненный шаблон (.xlsx)", type="xlsx")
+        imp_mode = st.radio("Режим", ["update", "replace"], horizontal=True,
+                            format_func={"update": "Дополнить / обновить (по названию)",
+                                         "replace": "Заменить списки целиком"}.get)
+        if xl is not None:
+            changes, errs, summ = excel_io.import_workbook(xl.getvalue(), d, imp_mode)
+            st.markdown("**Что будет загружено:**\n\n- " + "\n- ".join(summ) if summ else "")
+            if errs:
+                st.warning("Замечания (эти строки будут пропущены):\n\n- " + "\n- ".join(errs))
+            if changes and st.button("✅ Загрузить в базу", type="primary"):
+                try:
+                    for t in ["rooms", "subjects", "teachers", "classes", "workloads"]:
+                        if t in changes:
+                            S.replace(t, changes[t])
+                    toast("Данные из Excel загружены"); st.rerun()
+                except Exception as e:
+                    msg = str(e)
+                    if "groups_count" in msg:
+                        msg += " — выполните в Supabase SQL: alter table classes add column if not exists groups_count int not null default 1;"
+                    st.error(f"Ошибка загрузки: {msg}")
         st.subheader("Очистка")
         if st.checkbox("Я понимаю, что всё будет удалено") and st.button("🗑 Очистить все данные"):
             S.wipe(); toast("Данные удалены"); st.rerun()
